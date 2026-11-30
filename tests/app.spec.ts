@@ -1,0 +1,236 @@
+import { expect, test, type Download } from "@playwright/test";
+import { readFile } from "node:fs/promises";
+const fixture = "tests/fixtures/pose.webm";
+async function content(download: Download) {
+  return readFile((await download.path())!, "utf8");
+}
+
+test("real human MediaPipe inference, ROI, two-video comparison, exports", async ({
+  page,
+}, info) => {
+  const foreign: string[] = [],
+    assets: string[] = [];
+  const origin = new URL(String(info.project.use.baseURL)).origin;
+  await page.route("**/*", (route) => {
+    const url = new URL(route.request().url());
+    if (/^https?:$/.test(url.protocol) && url.origin !== origin) {
+      foreign.push(url.origin);
+      return route.abort();
+    }
+    if (url.pathname.includes("/mediapipe/")) assets.push(url.pathname);
+    return route.continue();
+  });
+  await page.goto("./");
+  await expect(
+    page.getByRole("heading", { name: "回転動作の解析" }),
+  ).toBeVisible();
+  const picker = page.getByLabel("動画ファイルを選択", { exact: true });
+  await picker.setInputFiles([fixture, fixture]);
+  await expect(page.getByLabel("動画 2 の名前")).toHaveValue("pose.webm");
+  await page.getByLabel("動画 2 の条件ラベル").fill("シューズB");
+  const svg = page.getByTestId("geometry");
+  await svg.scrollIntoViewIfNeeded();
+  const box = (await svg.boundingBox())!;
+  await page.mouse.move(box.x + box.width * 0.03, box.y + box.height * 0.03);
+  await page.mouse.down();
+  await page.mouse.move(box.x + box.width * 0.97, box.y + box.height * 0.97, {
+    steps: 5,
+  });
+  await page.mouse.up();
+  await expect(page.getByTestId("roi")).toBeVisible();
+  await page.getByLabel("開始時刻", { exact: true }).fill("0.1");
+  await page.getByLabel("終了時刻", { exact: true }).fill("0.9");
+  await page
+    .getByRole("button", { name: "姿勢推定を開始", exact: true })
+    .click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "解析完了" }),
+  ).toContainText(/有効な身体軸 [1-9]/, { timeout: 45000 });
+  await page.getByRole("button", { name: "動画 1 を選択" }).click();
+  await page.getByLabel("動画 1 の条件ラベル").fill("シューズA");
+  await page
+    .getByRole("button", { name: "姿勢推定を開始", exact: true })
+    .click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "解析完了" }),
+  ).toContainText(/有効な身体軸 [1-9]/, { timeout: 45000 });
+  await expect(page.getByTestId("result-canvas")).toHaveCount(2);
+  await expect(page.getByRole("table")).toContainText("シューズA");
+  await expect(page.getByRole("table")).toContainText("シューズB");
+  const jsonEvent = page.waitForEvent("download");
+  await page.getByRole("button", { name: "解析プロジェクト JSON" }).click();
+  const data = JSON.parse(await content(await jsonEvent));
+  expect(data.clips).toHaveLength(2);
+  const report = data.clips.map(
+    (clip: {
+      samples: { image: unknown[]; world: unknown[]; timing: string }[];
+      result: string;
+      analysis: { frames: { angle: number | null }[] };
+    }) => {
+      const detected = clip.samples.filter(
+        (f) => f.image.length === 33 && f.world.length === 33,
+      );
+      const validAngles = clip.analysis.frames.filter(
+        (f) => f.angle !== null,
+      ).length;
+      expect(detected.length).toBeGreaterThan(0);
+      expect(validAngles).toBeGreaterThan(0);
+      return {
+        delegate: clip.result,
+        samples: clip.samples.length,
+        detected: detected.length,
+        decoded: clip.samples.filter((f) => f.timing === "decoded").length,
+        validAngles,
+      };
+    },
+  );
+  console.log("MediaPipe:", JSON.stringify(report));
+  await page.getByLabel("再生方式").selectOption("percent");
+  await page.getByLabel("同期位置").fill("0.5");
+  await expect
+    .poll(() =>
+      page
+        .locator(".result-video")
+        .first()
+        .evaluate((v) => (v as HTMLVideoElement).currentTime),
+    )
+    .toBeCloseTo(0.6, 1);
+  await page.getByLabel("表示モード").selectOption("axis");
+  await expect
+    .poll(async () =>
+      page
+        .getByTestId("result-canvas")
+        .first()
+        .evaluate((node) => {
+          const canvas = node as HTMLCanvasElement;
+          const bytes = canvas
+            .getContext("2d")!
+            .getImageData(0, 0, canvas.width, canvas.height).data;
+          for (let i = 0; i < bytes.length; i += 4)
+            if (
+              bytes[i] > 150 &&
+              bytes[i + 1] > 50 &&
+              bytes[i + 1] < 140 &&
+              bytes[i + 2] < 110
+            )
+              return true;
+          return false;
+        }),
+    )
+    .toBe(true);
+  const csvEvent = page.waitForEvent("download");
+  await page.getByRole("button", { name: "フレーム別 CSV" }).click();
+  const csv = await content(await csvEvent);
+  expect(csv).toContain("angle_signed_deg");
+  expect(csv).toContain("シューズB");
+  expect(assets.some((a) => a.endsWith(".task"))).toBeTruthy();
+  expect(assets.some((a) => a.endsWith(".wasm"))).toBeTruthy();
+  expect(foreign).toEqual([]);
+  for (const label of [
+    "比較グラフ PNG",
+    "比較表 PNG",
+    "骨格 PNG",
+    "映像＋骨格 PNG",
+  ]) {
+    const event = page.waitForEvent("download");
+    await page
+      .getByRole("button", { name: label, exact: true })
+      .first()
+      .click();
+    const file = await event;
+    expect(file.suggestedFilename()).toMatch(/\.png$/);
+    const bytes = await readFile((await file.path())!);
+    expect(bytes.subarray(0, 8)).toEqual(
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    );
+  }
+
+  await page.screenshot({
+    path: "test-results/real-inference.png",
+    fullPage: true,
+  });
+  await info.attach("real-inference", {
+    body: JSON.stringify({ report, assets, foreign }),
+    contentType: "application/json",
+  });
+});
+
+test("capture requires a separate recording command and adds actual MediaRecorder output", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator.mediaDevices, "getDisplayMedia", {
+      value: async () => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 320;
+        canvas.height = 240;
+        const ctx = canvas.getContext("2d")!;
+        let frame = 0;
+        const stream = canvas.captureStream(15);
+        const timer = setInterval(() => {
+          ctx.fillStyle = frame++ % 2 ? "#a87" : "#28b";
+          ctx.fillRect(0, 0, 320, 240);
+        }, 50);
+        const track = stream.getVideoTracks()[0],
+          stop = track.stop.bind(track);
+        track.stop = () => {
+          clearInterval(timer);
+          stop();
+        };
+        return stream;
+      },
+    });
+  });
+  await page.goto("./");
+  await page.getByText("画面録画・YouTube から入力").click();
+  await page.getByRole("button", { name: "共有対象を選択" }).click();
+  await expect(page.locator("video.preview")).toBeVisible();
+  await expect(
+    page.getByRole("button", { name: "録画停止", exact: true }),
+  ).toBeDisabled();
+  await page.getByRole("button", { name: "録画開始", exact: true }).click();
+  await expect(page.getByLabel("録画時間")).toContainText(/0\.[2-9] 秒/);
+  await page.getByRole("button", { name: "録画停止", exact: true }).click();
+  await page.getByRole("button", { name: "録画を解析対象に追加" }).click();
+  await expect(
+    page.getByRole("status").filter({ hasText: "動画を読み込みました" }),
+  ).toBeVisible();
+  await page.getByRole("button", { name: "共有終了" }).click();
+});
+test("mobile layout, YouTube link and corrupt video error", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("./");
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await page.getByText("画面録画・YouTube から入力").click();
+  await page.getByRole("button", { name: "YouTube URL", exact: true }).click();
+  await page
+    .getByLabel("YouTube 動画の URL")
+    .fill("https://youtu.be/JsyJXA1SGaQ");
+  await expect(
+    page.getByRole("link", { name: "YouTube を別タブで開く" }),
+  ).toHaveAttribute("href", "https://www.youtube.com/watch?v=JsyJXA1SGaQ");
+  await page
+    .getByLabel("動画ファイルを選択", { exact: true })
+    .setInputFiles({
+      name: "invalid.mov",
+      mimeType: "video/quicktime",
+      buffer: Buffer.from("not a video"),
+    });
+  await expect(page.getByRole("alert")).toContainText("H.264 MP4 または WebM");
+});
+
+test("four clips can be registered and a fifth is rejected", async ({
+  page,
+}) => {
+  await page.goto("./");
+  const picker = page.getByLabel("動画ファイルを選択", { exact: true });
+  await picker.setInputFiles([fixture, fixture, fixture, fixture, fixture]);
+  await expect(page.locator(".clip-row")).toHaveCount(4);
+  await expect(page.getByRole("alert")).toContainText("最大4本");
+  await page.getByRole("button", { name: "動画 4 を削除" }).click();
+  await expect(page.locator(".clip-row")).toHaveCount(3);
+});
