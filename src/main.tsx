@@ -20,6 +20,8 @@ import {
   csv,
   defaults,
   type Clip,
+  type Point,
+  good,
   type Settings,
 } from "./metrics";
 import { infer, waitMedia } from "./pose";
@@ -209,9 +211,37 @@ function App() {
     edit(clip.id, {
       settings: { ...s, ...patch },
       ...(invalidates
-        ? { samples: [], result: undefined, coverage: undefined }
+        ? {
+            samples: [],
+            result: undefined,
+            coverage: undefined,
+            inferenceId: undefined,
+            corrections: undefined,
+          }
         : {}),
     });
+  }
+  function correct(
+    id: string,
+    inferenceId: string | undefined,
+    sample: number,
+    landmark: number,
+    point?: Point,
+  ) {
+    const current = clipsRef.current.find((c) => c.id === id);
+    if (
+      !current ||
+      current.inferenceId !== inferenceId ||
+      !current.samples.find((f) => f.index === sample)?.image[landmark]
+    )
+      return;
+    const corrections = { ...current.corrections };
+    const frame = { ...corrections[sample] };
+    if (point) frame[landmark] = point;
+    else delete frame[landmark];
+    if (Object.keys(frame).length) corrections[sample] = frame;
+    else delete corrections[sample];
+    edit(id, { corrections });
   }
   function seek(t: number) {
     if (!clip || !video.current) return;
@@ -258,11 +288,15 @@ function App() {
       edit(clip.id, {
         samples,
         result: delegate,
+        inferenceId: crypto.randomUUID(),
+        corrections: undefined,
         coverage: { start: clip.settings.start, end: clip.settings.end },
       });
-      const valid = analyzeClip({ ...clip, samples }).frames.filter(
-        (f) => f.angle !== null,
-      ).length;
+      const valid = analyzeClip({
+        ...clip,
+        samples,
+        corrections: undefined,
+      }).frames.filter((f) => f.angle !== null).length;
       setNotice(
         `解析完了 · 有効な身体軸 ${valid} / ${samples.length} サンプル（${delegate}）`,
       );
@@ -279,17 +313,26 @@ function App() {
     setStep(4);
     if (kind === "json") {
       const data = {
-        schemaVersion: 1,
+        schemaVersion: 2,
         application: "Ballet Motion Analyzer",
         version: "0.1.0",
         model: "pose_landmarker_lite/float16/1",
         normalization,
         axisStyle: style,
         personId: "person-1",
-        clips: clips.map(({ url, ...clip }) => ({
-          ...clip,
-          analysis: analyzeClip({ ...clip, url }, normalization),
-        })),
+        clips: clips.map(({ url, ...clip }) => {
+          const analysis = analyzeClip({ ...clip, url }, normalization);
+          return {
+            ...clip,
+            analysis,
+            landmarkInputs: analysis.frames.map(({ sample }) => ({
+              sample: sample.index,
+              image: sample.image.map((point) =>
+                good(point, clip.settings.confidence) ? point : null,
+              ),
+            })),
+          };
+        }),
       };
       download(
         new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }),
@@ -903,7 +946,7 @@ function App() {
               </div>
             </details>
           )}
-          <Compare all={entries} style={style} />
+          <Compare all={entries} style={style} onCorrection={correct} />
         </Section>
         <Section index={4} kicker="STEP 5">
           <p>

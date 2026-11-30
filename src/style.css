@@ -714,3 +714,31 @@ footer {
   box-shadow: 0 0 0 1px #6847a9;
   cursor: ew-resize;
 }
+
+.tile-playback {
+  margin: 0.6rem 0;
+}
+.tile-playback button,
+.landmark-controls button {
+  min-height: 44px;
+}
+.tile-playback input[type="range"] {
+  display: block;
+  width: 100%;
+  min-height: 30px;
+  margin: 0;
+}
+.tile-playback output {
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+.video-shell .landmark-overlay {
+  touch-action: none;
+  cursor: crosshair;
+}
+.landmark-controls {
+  padding: 0.65rem;
+  margin-top: 0.55rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}

@@ -1,6 +1,8 @@
 import { expect, test, type Download } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import type { Analysis, Clip } from "../src/metrics";
+test.use({ hasTouch: true });
+
 const fixture = "tests/fixtures/pose.webm";
 async function content(download: Download) {
   return readFile((await download.path())!, "utf8");
@@ -218,6 +220,154 @@ test("real human MediaPipe inference, ROI, two-video comparison, exports", async
       Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
     );
   }
+
+  // Use the ROI clip so the drag is checked against original image coordinates.
+  await page.getByLabel("再生方式").selectOption("individual");
+  const tile = page
+    .locator(".result-tile")
+    .filter({ has: page.getByRole("heading", { name: "シューズB" }) });
+  const clipVideo = tile.locator("video");
+  const seek = tile.getByLabel("再生位置");
+  await tile.getByRole("button", { name: "区間の先頭へ" }).click();
+  await expect
+    .poll(() => clipVideo.evaluate((v) => (v as HTMLVideoElement).currentTime))
+    .toBeCloseTo(0.1, 3);
+  await tile.getByRole("button", { name: "再生", exact: true }).click();
+  await tile.getByRole("button", { name: "一時停止", exact: true }).click();
+  await expect
+    .poll(() => clipVideo.evaluate((v) => (v as HTMLVideoElement).paused))
+    .toBe(true);
+  await seek.fill("0.66");
+  await tile.getByRole("button", { name: "再生", exact: true }).click();
+  await expect
+    .poll(() => clipVideo.evaluate((v) => (v as HTMLVideoElement).currentTime))
+    .toBeCloseTo(0.9, 3);
+  await expect
+    .poll(() => clipVideo.evaluate((v) => (v as HTMLVideoElement).paused))
+    .toBe(true);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.addStyleTag({
+    content: "html { scroll-behavior: auto !important; }",
+  });
+  await seek.fill("0.65");
+  await tile.getByRole("button", { name: "再生", exact: true }).tap();
+  await expect
+    .poll(() => clipVideo.evaluate((v) => (v as HTMLVideoElement).currentTime))
+    .toBeCloseTo(0.9, 3);
+  await page.setViewportSize({ width: 1280, height: 720 });
+
+  const sample = calibrated.samples.find((f) => f.time >= 0.45 && f.image[31])!;
+  await seek.fill(String(sample.time));
+  await tile.getByRole("button", { name: "関節位置を修正" }).click();
+  await expect(
+    tile.getByText(`サンプル #${sample.index + 1}`, { exact: false }),
+  ).toBeVisible();
+  const toe = tile.locator('[data-landmark="31"]');
+  await tile.getByLabel("関節", { exact: true }).selectOption("31");
+  await toe.scrollIntoViewIfNeeded();
+  const toeBox = (await toe.boundingBox())!;
+  const originalX = sample.image[31].x;
+  const canvasBox = (await tile.getByTestId("result-canvas").boundingBox())!;
+  const dx = 15;
+  await page.mouse.move(
+    toeBox.x + toeBox.width / 2,
+    toeBox.y + toeBox.height / 2,
+  );
+  await page.mouse.down();
+  await page.mouse.move(
+    toeBox.x + toeBox.width / 2 + dx,
+    toeBox.y + toeBox.height / 2,
+    {
+      steps: 4,
+    },
+  );
+  await page.mouse.up();
+  await tile.getByRole("button", { name: "修正を保存" }).click();
+  await expect(toe).not.toHaveAttribute("cx", String(originalX));
+  const downloadText = async (name: string) => {
+    const event = page.waitForEvent("download");
+    await page.getByRole("button", { name, exact: true }).click();
+    return content(await event);
+  };
+  const edited = JSON.parse(
+    await downloadText("解析プロジェクト JSON"),
+  ).clips.find((c: Clip) => c.id === calibrated.id);
+  expect(edited.samples).toEqual(calibrated.samples);
+  const manual = edited.corrections[sample.index][31];
+  expect(manual.x).toBeCloseTo(
+    originalX + (dx * calibrated.width) / canvasBox.width,
+    0,
+  );
+  expect(
+    edited.landmarkInputs.find(
+      (f: { sample: number }) => f.sample === sample.index,
+    ).image[31],
+  ).toMatchObject({ ...manual, manual: true });
+  await expect
+    .poll(() =>
+      tile.getByTestId("result-canvas").evaluate((node, point) => {
+        const canvas = node as HTMLCanvasElement;
+        return [
+          ...canvas
+            .getContext("2d")!
+            .getImageData(Math.round(point.x), Math.round(point.y), 1, 1).data,
+        ];
+      }, manual),
+    )
+    .toEqual([255, 209, 104, 255]);
+  expect(edited.analysis.motion.toe.path).not.toBe(
+    calibrated.analysis.motion.toe.path,
+  );
+  const rows = (await downloadText("ランドマーク CSV"))
+    .trim()
+    .split(/\r?\n/)
+    .map((row) => row.slice(1, -1).split('","'));
+  const header = rows[0];
+  const row = rows.find(
+    (row) =>
+      row[0] === calibrated.id && +row[3] === sample.index && +row[6] === 31,
+  )!;
+  expect(+row[header.indexOf("x_px")]).toBe(originalX);
+  expect(+row[header.indexOf("manual_x_px")]).toBe(manual.x);
+  expect(+row[header.indexOf("used_x_px")]).toBe(manual.x);
+  expect(row[header.indexOf("used_source")]).toBe("manual");
+  await tile.getByRole("button", { name: "推定位置に戻す" }).click();
+  await expect(toe).toHaveAttribute("cx", String(originalX));
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await toe.scrollIntoViewIfNeeded();
+  const mobileToe = (await toe.boundingBox())!;
+  const touchscreen = await page.context().newCDPSession(page);
+  const x = mobileToe.x + mobileToe.width / 2;
+  const y = mobileToe.y + mobileToe.height / 2;
+  await touchscreen.send("Input.dispatchTouchEvent", {
+    type: "touchStart",
+    touchPoints: [{ x, y }],
+  });
+  await touchscreen.send("Input.dispatchTouchEvent", {
+    type: "touchMove",
+    touchPoints: [{ x: x + 24, y }],
+  });
+  await touchscreen.send("Input.dispatchTouchEvent", {
+    type: "touchEnd",
+    touchPoints: [],
+  });
+  await expect(tile.getByRole("button", { name: "修正を保存" })).toBeEnabled();
+  await tile.getByRole("button", { name: "修正をキャンセル" }).click();
+  await expect(toe).toHaveAttribute("cx", String(originalX));
+  await tile.getByRole("button", { name: "関節編集を終了" }).click();
+  await expect(
+    tile.getByRole("button", { name: "再生", exact: true }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await touchscreen.detach();
+  await page.setViewportSize({ width: 1280, height: 720 });
+  console.log(
+    "Playback and landmark checks: interval controls, mouse and touch editing, recalculation, raw-data preservation and restore passed",
+  );
 
   await page.screenshot({
     path: "test-results/real-inference.png",

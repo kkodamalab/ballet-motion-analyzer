@@ -234,6 +234,7 @@ export function drawFrame(
   video: HTMLVideoElement,
   mode: Display,
   style: AxisStyle,
+  sampleIndex?: number,
 ) {
   ctx.clearRect(0, 0, clip.width, clip.height);
   const background = mode === "video" || mode === "overlay" || mode === "trail";
@@ -243,7 +244,10 @@ export function drawFrame(
     ctx.fillStyle = "#191827";
     ctx.fillRect(0, 0, clip.width, clip.height);
   }
-  const frame = nearest(clip, analysis, time);
+  const frame =
+    sampleIndex === undefined
+      ? nearest(clip, analysis, time)
+      : analysis.frames.find((f) => f.sample.index === sampleIndex);
   const stroke = (a: Point, b: Point, color: string, width: number) => {
     ctx.strokeStyle = color;
     ctx.lineWidth = width;
@@ -277,6 +281,15 @@ export function drawFrame(
         ),
       { color: "#fff", radius: Math.max(2, clip.width / 350), lineWidth: 1 },
     );
+  }
+  if (frame && (mode === "overlay" || mode === "skeleton")) {
+    for (const point of frame.sample.image) {
+      if (!point.manual) continue;
+      ctx.fillStyle = "#ffd168";
+      ctx.beginPath();
+      ctx.arc(point.x, point.y, Math.max(4, clip.width / 200), 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
   if (frame?.top && frame.bottom && mode !== "video" && style.enabled) {
     ctx.save();

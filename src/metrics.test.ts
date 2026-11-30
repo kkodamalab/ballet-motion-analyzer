@@ -99,3 +99,22 @@ test("CSV preserves zero, escapes labels and leaves missing cells empty", () => 
     '\uFEFF"a,""b","","","0","-3","\'=SUM(A1)"\r\n',
   );
 });
+
+test("manual 2D points override low confidence for one sample without changing raw data", () => {
+  const c = clip([0, 3, 1]);
+  c.samples[1].image[31].visibility = 0.1;
+  c.samples[1].image[31].presence = 0.2;
+  c.samples[1].world = [lm(3, 4)];
+  c.corrections = { 1: { 31: { x: 8, y: 10 } } };
+  const a = analyzeClip(c);
+  expect(a.motion.toe.path).toBe(15);
+  expect(a.frames[1].sample.image[31]).toMatchObject({
+    x: 8,
+    manual: true,
+    visibility: 0.1,
+    presence: 0.2,
+  });
+  expect(a.frames[1].sample.world).toBe(c.samples[1].world);
+  expect(c.samples[1].image[31].x).toBe(3);
+  expect(a.frames[0].sample.image[31].manual).toBeUndefined();
+});

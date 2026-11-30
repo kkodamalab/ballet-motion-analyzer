@@ -57,3 +57,11 @@ npm run e2e
 GitHub Pages の公開方式を GitHub Actions に設定すると、main のワークフローがビルド・テスト・デプロイ・公開URLでの実推論／CSV出力の確認を実行し、成功時にバージョンの Release を作成します。既に Chromium を導入済みの場合、`BMA_CHROMIUM` にその実行ファイルのパスを指定できます。公開版を別途検証するには `BMA_TEST_URL` に末尾スラッシュ付きの URL を指定し、`npm run e2e -- --grep 'real human'` を実行します。
 
 参照実装 [Video Motion Analyzer v0.2.0](https://github.com/kkodamalab/video-motion-analyzer/tree/v0.2.0)
+
+### 解析後の再生と関節位置の修正
+
+STEP 4 の「個別再生」で、各動画の下に再生・一時停止、解析区間の先頭、前後のサンプル、シークバーが表示されます。再生は解析区間の終端で停止します。
+
+「関節位置を修正」を押すと動画が停止し、観測サンプルを選んで関節点をドラッグできます。関節名の選択欄と画素単位の調整ボタンも使えます。「修正を保存」で集計を更新し、「推定位置に戻す」で元の結果へ戻せます。未保存の変更はサンプルを切り替えると破棄されます。手動修正した2D座標は元の信頼度が低くても集計に採用し、visibility、presence、推定3D座標は元の値を保持します。再推論が成功した場合、または ROI やサンプリング設定が変わった場合は修正を引き継ぎません。
+
+ランドマークCSVの `x_px`／`y_px` は推定位置、`manual_x_px`／`manual_y_px` は手動修正位置、`used_x_px`／`used_y_px` は解析区間内で品質判定を通過した平滑化前の入力です。`used_source` に由来を記録します。JSON（schemaVersion 2）の `samples`、`corrections`、`landmarkInputs` にそれぞれ同じ区別を保持します。
