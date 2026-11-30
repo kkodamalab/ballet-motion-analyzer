@@ -1,5 +1,6 @@
 import { expect, test, type Download } from "@playwright/test";
 import { readFile } from "node:fs/promises";
+import type { Analysis, Clip } from "../src/metrics";
 const fixture = "tests/fixtures/pose.webm";
 async function content(download: Download) {
   return readFile((await download.path())!, "utf8");
@@ -40,6 +41,21 @@ test("real human MediaPipe inference, ROI, two-video comparison, exports", async
   await expect(page.getByTestId("roi")).toBeVisible();
   await page.getByLabel("開始時刻", { exact: true }).fill("0.1");
   await page.getByLabel("終了時刻", { exact: true }).fill("0.9");
+  for (const [label, x1, y1, x2, y2] of [
+    ["床面線を描画", 0.15, 0.82, 0.85, 0.77],
+    ["鉛直線を描画", 0.62, 0.2, 0.55, 0.8],
+  ] as const) {
+    await page.getByRole("button", { name: label, exact: true }).click();
+    await svg.scrollIntoViewIfNeeded();
+    const b = (await svg.boundingBox())!;
+    await page.mouse.move(b.x + b.width * x1, b.y + b.height * y1);
+    await page.mouse.down();
+    await page.mouse.move(b.x + b.width * x2, b.y + b.height * y2, {
+      steps: 5,
+    });
+    await page.mouse.up();
+  }
+  await expect(svg.locator("line")).toHaveCount(2);
   await page
     .getByRole("button", { name: "姿勢推定を開始", exact: true })
     .click();
@@ -59,31 +75,39 @@ test("real human MediaPipe inference, ROI, two-video comparison, exports", async
   await expect(page.getByRole("table")).toContainText("シューズB");
   const jsonEvent = page.waitForEvent("download");
   await page.getByRole("button", { name: "解析プロジェクト JSON" }).click();
-  const data = JSON.parse(await content(await jsonEvent));
-  expect(data.clips).toHaveLength(2);
-  const report = data.clips.map(
-    (clip: {
-      samples: { image: unknown[]; world: unknown[]; timing: string }[];
-      result: string;
-      analysis: { frames: { angle: number | null }[] };
-    }) => {
-      const detected = clip.samples.filter(
-        (f) => f.image.length === 33 && f.world.length === 33,
-      );
-      const validAngles = clip.analysis.frames.filter(
-        (f) => f.angle !== null,
-      ).length;
-      expect(detected.length).toBeGreaterThan(0);
-      expect(validAngles).toBeGreaterThan(0);
-      return {
-        delegate: clip.result,
-        samples: clip.samples.length,
-        detected: detected.length,
-        decoded: clip.samples.filter((f) => f.timing === "decoded").length,
-        validAngles,
-      };
-    },
+  const data: { clips: (Clip & { analysis: Analysis })[] } = JSON.parse(
+    await content(await jsonEvent),
   );
+  expect(data.clips).toHaveLength(2);
+  const calibrated = data.clips.find((c) => c.label === "シューズB")!;
+  expect(calibrated.settings.floor).toHaveLength(2);
+  expect(calibrated.settings.vertical).toHaveLength(2);
+  expect(calibrated.settings.start).toBe(0.1);
+  expect(calibrated.settings.end).toBe(0.9);
+  expect(calibrated.settings.roi?.w).toBeGreaterThan(0);
+  for (const point of ["toe", "heel", "ankle"] as const) {
+    const metrics = calibrated.analysis.motion[point];
+    expect(metrics.rms).toEqual(expect.any(Number));
+    expect(metrics.sd).toEqual(expect.any(Number));
+    expect(metrics.path).toEqual(expect.any(Number));
+  }
+  const report = data.clips.map((clip) => {
+    const detected = clip.samples.filter(
+      (f) => f.image.length === 33 && f.world.length === 33,
+    );
+    const validAngles = clip.analysis.frames.filter(
+      (f) => f.angle !== null,
+    ).length;
+    expect(detected.length).toBeGreaterThan(0);
+    expect(validAngles).toBeGreaterThan(0);
+    return {
+      delegate: clip.result,
+      samples: clip.samples.length,
+      detected: detected.length,
+      decoded: clip.samples.filter((f) => f.timing === "decoded").length,
+      validAngles,
+    };
+  });
   console.log("MediaPipe:", JSON.stringify(report));
   await page.getByLabel("再生方式").selectOption("percent");
   await page.getByLabel("同期位置").fill("0.5");
@@ -118,6 +142,56 @@ test("real human MediaPipe inference, ROI, two-video comparison, exports", async
         }),
     )
     .toBe(true);
+  await page.getByLabel("表示モード").selectOption("skeleton");
+  await expect
+    .poll(() =>
+      page
+        .getByTestId("result-canvas")
+        .first()
+        .evaluate((node) => {
+          const canvas = node as HTMLCanvasElement;
+          const rgba = canvas
+            .getContext("2d")!
+            .getImageData(0, 0, canvas.width, canvas.height).data;
+          for (let i = 0; i < rgba.length; i += 4)
+            if (rgba[i] < 150 && rgba[i + 1] > 180 && rgba[i + 2] > 150)
+              return true;
+          return false;
+        }),
+    )
+    .toBe(true);
+  const desktop = await page
+    .locator(".result-tile")
+    .evaluateAll((tiles) =>
+      tiles.map((tile) => tile.getBoundingClientRect().top),
+    );
+  expect(desktop[0]).toBe(desktop[1]);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const mobile = await page
+    .locator(".result-tile")
+    .evaluateAll((tiles) =>
+      tiles.map((tile) => tile.getBoundingClientRect().top),
+    );
+  expect(mobile[1]).toBeGreaterThan(mobile[0]);
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth),
+  ).toBeLessThanOrEqual(390);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  const videos = page.locator(".result-video");
+  await page.getByLabel("同期位置").fill("0");
+  await page.getByRole("button", { name: "同期再生を開始" }).click();
+  await expect
+    .poll(() =>
+      videos.evaluateAll((nodes) =>
+        nodes
+          .map((v) => (v as HTMLVideoElement).currentTime)
+          .every((t) => t > 0.15),
+      ),
+    )
+    .toBe(true);
+  console.log(
+    "Additional checks: floor and vertical lines, support foot metrics, skeleton pixels, synchronized playback and desktop/mobile tile layout passed",
+  );
   const csvEvent = page.waitForEvent("download");
   await page.getByRole("button", { name: "フレーム別 CSV" }).click();
   const csv = await content(await csvEvent);
@@ -213,13 +287,11 @@ test("mobile layout, YouTube link and corrupt video error", async ({
   await expect(
     page.getByRole("link", { name: "YouTube を別タブで開く" }),
   ).toHaveAttribute("href", "https://www.youtube.com/watch?v=JsyJXA1SGaQ");
-  await page
-    .getByLabel("動画ファイルを選択", { exact: true })
-    .setInputFiles({
-      name: "invalid.mov",
-      mimeType: "video/quicktime",
-      buffer: Buffer.from("not a video"),
-    });
+  await page.getByLabel("動画ファイルを選択", { exact: true }).setInputFiles({
+    name: "invalid.mov",
+    mimeType: "video/quicktime",
+    buffer: Buffer.from("not a video"),
+  });
   await expect(page.getByRole("alert")).toContainText("H.264 MP4 または WebM");
 });
 
