@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Play, Pause } from "lucide-react";
 import {
   drawFrame,
@@ -8,6 +8,16 @@ import {
   type Display,
 } from "./Views";
 import { png, type Entry } from "./exports";
+import { LandmarkEditor } from "./LandmarkEditor";
+import type { Point } from "./metrics";
+
+type ApplyCorrection = (
+  clip: string,
+  inference: string | undefined,
+  sample: number,
+  landmark: number,
+  point?: Point,
+) => void;
 
 const modes = {
   video: "元映像のみ",
@@ -16,8 +26,19 @@ const modes = {
   axis: "身体軸のみ",
   trail: "軌跡表示",
 };
+const tileKey = ({ clip }: Entry) => `${clip.id}:${clip.inferenceId ?? ""}`;
 type Sync = "individual" | "clock" | "event" | "percent";
-export function Compare({ all, style }: { all: Entry[]; style: AxisStyle }) {
+export function Compare({
+  all,
+  style,
+  onCorrection,
+}: {
+  all: Entry[];
+  style: AxisStyle;
+  onCorrection: ApplyCorrection;
+}) {
+  const [editor, setEditor] = useState<string>();
+  const playbackCommand = useRef(0);
   const [mode, setMode] = useState<Display>("overlay");
   const [sync, setSync] = useState<Sync>("individual");
   const [position, setPosition] = useState(0);
@@ -25,6 +46,9 @@ export function Compare({ all, style }: { all: Entry[]; style: AxisStyle }) {
   const [error, setError] = useState("");
   const [selected, setSelected] = useState<string[]>([]);
   const entries = all.filter((e) => !selected.includes(e.clip.id));
+  const activeEditor = entries.some((entry) => tileKey(entry) === editor)
+    ? editor
+    : undefined;
   const videos = useRef(new Map<string, HTMLVideoElement>());
   const effectiveSync =
     sync === "event" &&
@@ -87,11 +111,13 @@ export function Compare({ all, style }: { all: Entry[]; style: AxisStyle }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [playing, effectiveSync, limit, all]);
   function pause() {
+    playbackCommand.current++;
     videos.current.forEach((video) => video.pause());
     setPlaying(false);
   }
   async function play() {
     setError("");
+    const command = ++playbackCommand.current;
     const start = position >= 1 ? 0 : position;
     seek(start);
     try {
@@ -106,8 +132,9 @@ export function Compare({ all, style }: { all: Entry[]; style: AxisStyle }) {
           await video.play();
         }),
       );
-      setPlaying(true);
+      if (command === playbackCommand.current) setPlaying(true);
     } catch {
+      if (command !== playbackCommand.current) return;
       pause();
       setError(
         "同期再生を開始できませんでした。動画の読み込みを確認してください。",
@@ -131,6 +158,7 @@ export function Compare({ all, style }: { all: Entry[]; style: AxisStyle }) {
               checked={!selected.includes(e.clip.id)}
               onChange={(event) => {
                 pause();
+                if (editor === tileKey(e)) setEditor(undefined);
                 setSelected((old) =>
                   event.target.checked
                     ? old.filter((id) => id !== e.clip.id)
@@ -163,6 +191,7 @@ export function Compare({ all, style }: { all: Entry[]; style: AxisStyle }) {
             onChange={(e) => {
               pause();
               setPosition(0);
+              setEditor(undefined);
               setSync(e.target.value as Sync);
               videos.current.forEach((v) => (v.playbackRate = 1));
             }}
@@ -206,10 +235,25 @@ export function Compare({ all, style }: { all: Entry[]; style: AxisStyle }) {
       <div className="compare-grid">
         {entries.map((entry, i) => (
           <Tile
-            key={entry.clip.id}
+            key={tileKey(entry)}
             {...{ entry, mode, style }}
             index={i}
-            individual={effectiveSync === "individual"}
+            individual={
+              effectiveSync === "individual" &&
+              (!activeEditor || activeEditor === tileKey(entry))
+            }
+            editing={activeEditor === tileKey(entry)}
+            onEdit={(open) => {
+              pause();
+              setEditor(open ? tileKey(entry) : undefined);
+              if (open) {
+                setSync("individual");
+                videos.current.forEach((v) => {
+                  v.playbackRate = 1;
+                });
+              }
+            }}
+            onCorrection={onCorrection}
             register={(id, video) => {
               if (video) videos.current.set(id, video);
               else videos.current.delete(id);
@@ -234,6 +278,9 @@ function Tile({
   style,
   index,
   individual,
+  editing,
+  onEdit,
+  onCorrection,
   register,
 }: {
   entry: Entry;
@@ -241,10 +288,86 @@ function Tile({
   style: AxisStyle;
   index: number;
   individual: boolean;
+  editing: boolean;
+  onEdit: (open: boolean) => void;
+  onCorrection: ApplyCorrection;
   register: (id: string, v: HTMLVideoElement | null) => void;
 }) {
   const { clip, analysis } = entry;
   const [zoom, setZoom] = useState(1);
+  const [current, setCurrent] = useState(clip.settings.start);
+  const [playing, setPlaying] = useState(false);
+  const [failure, setFailure] = useState("");
+  const [editIndex, setEditIndex] = useState<number>();
+  const { start, end } = clip.settings;
+  const editable = useMemo(
+    () =>
+      analysis.frames.filter((frame) =>
+        frame.sample.image.some((p) => [p.x, p.y, p.z].every(Number.isFinite)),
+      ),
+    [analysis.frames],
+  );
+  const editFrame = editing
+    ? editable.find((frame) => frame.sample.index === editIndex)
+    : undefined;
+  const editSample = editFrame?.sample;
+  const frames = editing ? editable : analysis.frames;
+  const sampleTime = editSample?.time ?? current;
+  const previous = frames.findLast((f) => f.sample.time < sampleTime - 0.0001);
+  const next = frames.find((f) => f.sample.time > sampleTime + 0.0001);
+
+  function seek(time: number) {
+    const v = video.current;
+    if (!v || v.readyState < 1) return;
+    v.currentTime = Math.min(end, Math.max(start, time));
+    setCurrent(v.currentTime);
+  }
+
+  function jump(frame: (typeof frames)[number]) {
+    video.current?.pause();
+    setEditIndex(frame.sample.index);
+    seek(frame.sample.time);
+  }
+
+  async function togglePlay() {
+    const v = video.current;
+    if (!v || editing) return;
+    if (!v.paused) {
+      v.pause();
+      return;
+    }
+    setFailure("");
+    if (v.currentTime < start || v.currentTime >= end - 0.001) seek(start);
+    try {
+      await v.play();
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === "AbortError"))
+        setFailure("再生できませんでした。動画の読み込みを確認してください。");
+    }
+  }
+
+  function edit() {
+    if (editing) {
+      onEdit(false);
+      return;
+    }
+    const time = video.current?.currentTime ?? current;
+    const frame = editable.reduce<(typeof editable)[number] | undefined>(
+      (best, candidate) =>
+        !best ||
+        Math.abs(candidate.sample.time - time) <
+          Math.abs(best.sample.time - time)
+          ? candidate
+          : best,
+      undefined,
+    );
+    if (!frame) return;
+    onEdit(true);
+    jump(frame);
+  }
+  const [editorControls, setEditorControls] = useState<HTMLDivElement | null>(
+    null,
+  );
   const video = useRef<HTMLVideoElement>(null),
     canvas = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
@@ -257,7 +380,20 @@ function Tile({
     if (!v || !ctx) return;
     let handle: number;
     function draw() {
-      drawFrame(ctx!, clip, analysis, v!.currentTime, v!, mode, style);
+      if (individual && !editing && !v!.paused && v!.currentTime >= end) {
+        v!.pause();
+        if (v!.currentTime !== end) v!.currentTime = end;
+      }
+      drawFrame(
+        ctx!,
+        clip,
+        analysis,
+        v!.currentTime,
+        v!,
+        editing ? "overlay" : mode,
+        style,
+        editSample?.index,
+      );
     }
     function animate() {
       draw();
@@ -273,7 +409,16 @@ function Tile({
       events.forEach((event) => v.removeEventListener(event, draw));
       v.removeEventListener("play", animate);
     };
-  }, [clip, analysis, mode, style]);
+  }, [
+    clip,
+    analysis,
+    mode,
+    style,
+    individual,
+    editing,
+    editSample?.index,
+    end,
+  ]);
   function snapshot(display: Display) {
     if (!video.current) return;
     const image = document.createElement("canvas");
@@ -287,6 +432,7 @@ function Tile({
       video.current,
       display,
       style,
+      editSample?.index,
     );
     png(image, `BMA-${index + 1}-${display}.png`);
   }
@@ -304,19 +450,98 @@ function Tile({
           data-testid="result-canvas"
           style={{ transform: `scale(${zoom})` }}
         />
+        {editSample && (
+          <LandmarkEditor
+            key={editSample.index}
+            clip={clip}
+            sample={editSample}
+            zoom={zoom}
+            controls={editorControls}
+            onCorrection={(id, point) =>
+              onCorrection(
+                clip.id,
+                clip.inferenceId,
+                editSample.index,
+                id,
+                point,
+              )
+            }
+          />
+        )}
       </div>
       <video
         ref={video}
-        className={individual ? "result-video" : "result-video sync-hidden"}
+        className="result-video sync-hidden"
+        aria-hidden="true"
         src={clip.url}
         muted
         playsInline
-        controls={individual}
         preload="auto"
         onLoadedMetadata={(e) => {
-          e.currentTarget.currentTime = clip.settings.start;
+          e.currentTarget.currentTime = start;
+          setCurrent(start);
         }}
+        onTimeUpdate={(e) => setCurrent(e.currentTarget.currentTime)}
+        onSeeked={(e) => setCurrent(e.currentTarget.currentTime)}
+        onPlay={() => setPlaying(true)}
+        onPause={() => setPlaying(false)}
+        onEnded={() => setPlaying(false)}
       />
+      {individual && (
+        <div className="tile-playback" aria-label="動画の再生操作">
+          <div className="row">
+            <button
+              disabled={editing || end <= start}
+              onClick={() => void togglePlay()}
+            >
+              {playing ? <Pause size={16} /> : <Play size={16} />}
+              {playing ? "一時停止" : "再生"}
+            </button>
+            <button
+              disabled={editing}
+              onClick={() => {
+                video.current?.pause();
+                seek(start);
+              }}
+            >
+              区間の先頭へ
+            </button>
+            <button
+              disabled={!previous}
+              onClick={() => previous && jump(previous)}
+            >
+              前のサンプル
+            </button>
+            <button disabled={!next} onClick={() => next && jump(next)}>
+              次のサンプル
+            </button>
+          </div>
+          <label>
+            再生位置
+            <input
+              type="range"
+              min={start}
+              max={end}
+              step="any"
+              value={Math.min(end, Math.max(start, current))}
+              disabled={editing || end <= start}
+              onChange={(e) => seek(+e.target.value)}
+            />
+          </label>
+          <output>
+            {current.toFixed(3)} 秒 ／ 解析区間 {start.toFixed(3)}〜
+            {end.toFixed(3)} 秒
+          </output>
+        </div>
+      )}
+      {failure && <p role="alert">{failure}</p>}
+      <div className="row">
+        <button disabled={!editable.length && !editing} onClick={edit}>
+          {editing ? "関節編集を終了" : "関節位置を修正"}
+        </button>
+      </div>
+      <div ref={setEditorControls} />
+      {editing && !editSample && <p>編集できるサンプルを選択してください。</p>}
       <label>
         表示倍率{" "}
         <input

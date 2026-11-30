@@ -5,6 +5,7 @@ export type Landmark = Point & {
   z: number;
   visibility?: number;
   presence?: number;
+  manual?: true;
 };
 export type Sample = {
   index: number;
@@ -42,6 +43,8 @@ export type Clip = {
   settings: Settings;
   samples: Sample[];
   result?: string;
+  inferenceId?: string;
+  corrections?: Record<number, Record<number, Point>>;
   coverage?: { start: number; end: number };
 };
 export const defaults: Settings = {
@@ -115,9 +118,19 @@ export function good(
   return (
     !!l &&
     [l.x, l.y, l.z].every(Number.isFinite) &&
-    (l.visibility ?? 0) >= confidence &&
-    (l.presence ?? 1) >= confidence
+    (l.manual ||
+      ((l.visibility ?? 0) >= confidence && (l.presence ?? 1) >= confidence))
   );
+}
+export function effectiveSample(clip: Clip, sample: Sample): Sample {
+  const corrections = clip.corrections?.[sample.index];
+  if (!corrections) return sample;
+  return {
+    ...sample,
+    image: sample.image.map((point, id) =>
+      corrections[id] ? { ...point, ...corrections[id], manual: true } : point,
+    ),
+  };
 }
 const midpoint = (a?: Point, b?: Point) =>
   a && b ? { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 } : undefined;
@@ -160,8 +173,9 @@ export function analyzeClip(
   const samples = clip.samples.filter(
     (f) => f.time >= s.start - 1e-6 && f.time <= s.end + 1e-6,
   );
-  const side = chooseFoot(samples, s);
-  const raw = samples.map((sample) => {
+  const effective = samples.map((sample) => effectiveSample(clip, sample));
+  const side = chooseFoot(effective, s);
+  const raw = effective.map((sample) => {
     const at = (id: number) =>
       good(sample.image[id], s.confidence) ? sample.image[id] : undefined;
     const [toe, heel, ankle] = side ? footIds(side) : [];

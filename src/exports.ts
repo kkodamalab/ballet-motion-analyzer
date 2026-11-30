@@ -1,4 +1,11 @@
-import { csv, good, pointNames, type Analysis, type Clip } from "./metrics";
+import {
+  csv,
+  effectiveSample,
+  good,
+  pointNames,
+  type Analysis,
+  type Clip,
+} from "./metrics";
 
 const summaryMetrics = ["horizontal", "path", "sd", "rms", "max"] as const;
 
@@ -57,6 +64,12 @@ export function tables(entries: Entry[]) {
       "world_x_m_estimate",
       "world_y_m_estimate",
       "world_z_m_estimate",
+      "inference_id",
+      "manual_x_px",
+      "manual_y_px",
+      "used_x_px",
+      "used_y_px",
+      "used_source",
     ],
   ] as unknown[][];
   for (const { clip, analysis: a } of entries) {
@@ -94,10 +107,18 @@ export function tables(entries: Entry[]) {
         }),
       ]),
     );
-    for (const f of clip.samples)
+    const inRange = new Set(a.frames.map((frame) => frame.sample.index));
+    for (const f of clip.samples) {
+      const effective = effectiveSample(clip, f);
       for (let i = 0; i < 33; i++) {
         const p = f.image[i],
           w = f.world[i];
+        const corrected = clip.corrections?.[f.index]?.[i];
+        const input = effective.image[i];
+        const used =
+          inRange.has(f.index) && good(input, clip.settings.confidence)
+            ? input
+            : undefined;
         landmarks.push([
           clip.id,
           clip.label,
@@ -119,8 +140,15 @@ export function tables(entries: Entry[]) {
           w?.x,
           w?.y,
           w?.z,
+          clip.inferenceId,
+          corrected?.x,
+          corrected?.y,
+          used?.x,
+          used?.y,
+          used ? (used.manual ? "manual" : "mediapipe") : undefined,
         ]);
       }
+    }
   }
   return {
     summary: csv(summary),
